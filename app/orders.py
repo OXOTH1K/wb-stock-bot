@@ -345,16 +345,16 @@ class OrderMonitor:
             f"Артикул: {order.article or '—'}",
             f"Заказ: {order.id}",
         ]
-        price = format_kopecks(order.buyer_price, order.currency_code)
+        # The seller portal shows the order price without the WB Wallet
+        # discount; show it first so the notification matches the portal.
+        price = format_kopecks(
+            order.order_price or order.buyer_price, order.currency_code
+        )
         if price:
-            lines.append(f"Цена покупателя: {price}")
-            order_price = format_kopecks(
-                order.order_price, order.currency_code
-            )
-            if order_price and order.order_price > order.buyer_price:
-                lines.append(
-                    f"Цена без скидки WB Кошелёк: {order_price}"
-                )
+            lines.append(f"Цена заказа: {price}")
+            paid = format_kopecks(order.buyer_price, order.currency_code)
+            if paid and order.buyer_price < order.order_price:
+                lines.append(f"Покупатель заплатил: {paid}")
         if order.offices:
             lines.append(f"Направление WB: {', '.join(order.offices)}")
         if supplies is None:

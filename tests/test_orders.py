@@ -158,14 +158,14 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tg.broadcasts), 1)
         self.assertIn("Новый WB FBS-заказ", tg.broadcasts[0][1])
 
-    async def test_notification_shows_buyer_final_price(self):
+    async def test_notification_shows_order_price(self):
         row = self.row() | {"finalPrice": 125000, "currencyCode": 643}
         monitor, _, tg = self.monitor([row], [])
 
         await monitor.refresh()
 
         self.assertIn(
-            "Цена покупателя: 1\u00a0250\u00a0₽", tg.broadcasts[0][1]
+            "Цена заказа: 1\u00a0250\u00a0₽", tg.broadcasts[0][1]
         )
 
     async def test_notification_falls_back_to_price_without_final_price(self):
@@ -175,10 +175,10 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         await monitor.refresh()
 
         self.assertIn(
-            "Цена покупателя: 999\u00a0₽", tg.broadcasts[0][1]
+            "Цена заказа: 999\u00a0₽", tg.broadcasts[0][1]
         )
 
-    async def test_notification_shows_price_without_wb_wallet_discount(self):
+    async def test_notification_shows_order_price_and_buyer_payment(self):
         row = self.row() | {
             "price": 32100,
             "finalPrice": 31100,
@@ -189,12 +189,10 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         await monitor.refresh()
 
         text = tg.broadcasts[0][1]
-        self.assertIn("Цена покупателя: 311\u00a0₽", text)
-        self.assertIn(
-            "Цена без скидки WB Кошелёк: 321\u00a0₽", text
-        )
+        self.assertIn("Цена заказа: 321\u00a0₽", text)
+        self.assertIn("Покупатель заплатил: 311\u00a0₽", text)
 
-    async def test_notification_skips_second_price_without_wallet_discount(self):
+    async def test_notification_skips_buyer_payment_without_wallet_discount(self):
         row = self.row() | {
             "price": 32100,
             "finalPrice": 32100,
@@ -204,9 +202,7 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
 
         await monitor.refresh()
 
-        self.assertNotIn(
-            "Цена без скидки WB Кошелёк", tg.broadcasts[0][1]
-        )
+        self.assertNotIn("Покупатель заплатил", tg.broadcasts[0][1])
 
     def test_prices_prefer_the_sale_currency_pair(self):
         monitor, _, _ = self.monitor()
@@ -239,7 +235,7 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
 
         await monitor.refresh()
 
-        self.assertNotIn("Цена покупателя", tg.broadcasts[0][1])
+        self.assertNotIn("Цена заказа", tg.broadcasts[0][1])
 
     async def test_failed_new_order_notification_is_retried(self):
         monitor, _, tg = self.monitor([self.row()], [])
