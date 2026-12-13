@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .config import Settings
 from .db import StateDB
+from .money import format_kopecks
 from .telegram import TelegramBot
 from .wb_client import WBAPIError, WildberriesClient
 
@@ -28,6 +29,11 @@ class FBSOrder:
     cargo_type: int
     cross_border_type: int
     offices: tuple[str, ...] = ()
+    # Sum the buyer actually pays, in kopecks. WB returns finalPrice only for
+    # new orders; order history can expose just price/convertedPrice. 0 means
+    # the API did not return any amount.
+    buyer_price: int = 0
+    currency_code: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,7 @@ class OrderMonitor:
             )
 
     def _parse_order(self, row: dict) -> FBSOrder:
+        buyer_price, currency_code = self._buyer_price(row)
         return FBSOrder(
             id=int(row["id"]),
             article=str(row.get("article") or ""),
@@ -117,7 +124,36 @@ class OrderMonitor:
             cargo_type=int(row.get("cargoType") or 0),
             cross_border_type=int(row.get("crossBorderType") or 0),
             offices=tuple(str(x) for x in (row.get("offices") or [])),
+            buyer_price=buyer_price,
+            currency_code=currency_code,
         )
+
+    @staticmethod
+    def _int(value: object) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _buyer_price(self, row: dict) -> tuple[int, int]:
+        """Return the buyer amount in kopecks and its ISO 4217 numeric code.
+
+        `/api/v3/orders/new` returns `finalPrice`/`convertedFinalPrice`, the
+        sum paid by the buyer including every discount. The order-history
+        endpoint used for recovery may expose only `price`, so it is a
+        fallback and the notification still shows an amount.
+        """
+        currency_code = self._int(row.get("currencyCode"))
+        for amount_field, currency_field in (
+            ("finalPrice", "currencyCode"),
+            ("convertedFinalPrice", "convertedCurrencyCode"),
+            ("price", "currencyCode"),
+            ("convertedPrice", "convertedCurrencyCode"),
+        ):
+            amount = self._int(row.get(amount_field))
+            if amount > 0:
+                return amount, self._int(row.get(currency_field)) or currency_code
+        return 0, currency_code
 
     async def _new_orders(self) -> list[FBSOrder]:
         data = await self.wb._json(
@@ -294,6 +330,9 @@ class OrderMonitor:
             f"Артикул: {order.article or '—'}",
             f"Заказ: {order.id}",
         ]
+        price = format_kopecks(order.buyer_price, order.currency_code)
+        if price:
+            lines.append(f"Цена покупателя: {price}")
         if order.offices:
             lines.append(f"Направление WB: {', '.join(order.offices)}")
         if supplies is None:

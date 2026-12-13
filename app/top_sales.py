@@ -202,13 +202,18 @@ class TopSalesAnalytics:
             row['buyouts'] = buyouts.get(row['sku'], 0)
         return ranked
 
-    async def view(self, force: bool = False) -> dict:
+    async def view(self, force: bool = False, today: date | None = None) -> dict:
+        """Return week/30-day rankings.
+
+        `today` exists so tests and callers can pin the reporting window;
+        production calls leave it unset and use the current Moscow date.
+        """
         if not force and self._cache is not None and time.monotonic() - self._cached_at < self.cache_seconds:
             return self._cache
         async with self._lock:
             if not force and self._cache is not None and time.monotonic() - self._cached_at < self.cache_seconds:
                 return self._cache
-            today = datetime.now(MSK).date()
+            today = today or datetime.now(MSK).date()
             week_start = today - timedelta(days=6)
             month_start = today - timedelta(days=29)
             month_wb, wb_error = self._wb_orders(month_start, today)

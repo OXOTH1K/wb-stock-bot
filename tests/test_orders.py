@@ -158,6 +158,33 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tg.broadcasts), 1)
         self.assertIn("Новый WB FBS-заказ", tg.broadcasts[0][1])
 
+    async def test_notification_shows_buyer_final_price(self):
+        row = self.row() | {"finalPrice": 125000, "currencyCode": 643}
+        monitor, _, tg = self.monitor([row], [])
+
+        await monitor.refresh()
+
+        self.assertIn(
+            "Цена покупателя: 1\u00a0250\u00a0₽", tg.broadcasts[0][1]
+        )
+
+    async def test_notification_falls_back_to_price_without_final_price(self):
+        row = self.row() | {"price": 99900, "currencyCode": 643}
+        monitor, _, tg = self.monitor([row], [])
+
+        await monitor.refresh()
+
+        self.assertIn(
+            "Цена покупателя: 999\u00a0₽", tg.broadcasts[0][1]
+        )
+
+    async def test_notification_omits_price_when_api_returns_none(self):
+        monitor, _, tg = self.monitor([self.row()], [])
+
+        await monitor.refresh()
+
+        self.assertNotIn("Цена покупателя", tg.broadcasts[0][1])
+
     async def test_failed_new_order_notification_is_retried(self):
         monitor, _, tg = self.monitor([self.row()], [])
         tg.fail_broadcasts = 1

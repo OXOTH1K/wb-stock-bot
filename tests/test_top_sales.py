@@ -73,7 +73,7 @@ class TopSalesTests(unittest.IsolatedAsyncioTestCase):
         client.list_order_postings = AsyncMock(side_effect=[RuntimeError('private detail'), []])
         analytics = TopSalesAnalytics(self.db, lambda: self.products, client,
                                       wb_sources=self.sources)
-        result = await analytics.view(force=True)
+        result = await analytics.view(force=True, today=date(2026, 10, 20))
         self.assertEqual(result['week']['wb']['items'][0]['sku'], 'WB-A')
         self.assertTrue(result['week']['wb']['ready'])
         self.assertIn('Не удалось загрузить заказы Ozon', result['week']['ozon']['error'])

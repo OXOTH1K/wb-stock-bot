@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from .config import Settings
 from .db import StateDB
+from .money import format_money
 from .ozon_client import OzonClient, OzonPosting, OzonStockRateLimitError
 from .telegram import TelegramBot
 
@@ -935,11 +936,19 @@ class OzonIntegration:
         lines.extend(["", "Товары:"])
         for product in posting.products[:20]:
             article = product.offer_id or "—"
-            lines.append(
+            price = format_money(product.customer_price, product.currency)
+            line = (
                 f"• {article} — {product.name} × {product.quantity}"
             )
+            if price:
+                line += f" · {price}"
+            lines.append(line)
         if len(posting.products) > 20:
             lines.append(f"… ещё позиций: {len(posting.products) - 20}")
+        total, total_currency = posting.buyer_total()
+        total_text = format_money(total, total_currency)
+        if total_text:
+            lines.extend(["", f"Итого для покупателя: {total_text}"])
         lines.extend(
             [
                 "",

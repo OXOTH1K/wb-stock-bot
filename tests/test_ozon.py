@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
 from types import SimpleNamespace
@@ -540,6 +541,42 @@ class OzonIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(count, 0)
         self.assertEqual(self.tg.sent, [])
 
+    async def test_order_notification_shows_buyer_price_and_total(self):
+        self.client.postings = [
+            OzonPosting(
+                posting_number="12345678-0001-1",
+                order_number="12345678",
+                status="awaiting_packaging",
+                cutoff="2026-09-21T10:00:00Z",
+                warehouse_id=10,
+                products=(
+                    OzonPostingProduct(
+                        "SKU-A",
+                        "Alpha Ozon",
+                        2,
+                        1001,
+                        customer_price=1250.0,
+                        currency="RUB",
+                    ),
+                ),
+            )
+        ]
+
+        await self.ozon.refresh_orders()
+
+        text = self.tg.broadcasts[0][1]
+        self.assertIn("× 2 · 1\u00a0250\u00a0₽", text)
+        self.assertIn(
+            "Итого для покупателя: 2\u00a0500\u00a0₽", text
+        )
+
+    async def test_order_notification_without_price_has_no_price_lines(self):
+        await self.ozon.refresh_orders()
+
+        text = self.tg.broadcasts[0][1]
+        self.assertNotIn("₽", text)
+        self.assertNotIn("Итого для покупателя", text)
+
 
 class ParsingOzonClient(OzonClient):
     def __init__(self, responses):
@@ -637,6 +674,91 @@ class OzonClientParsingTests(unittest.IsolatedAsyncioTestCase):
             client.requests[0][1]["limit"],
             100,
         )
+
+    async def test_posting_list_reads_buyer_price_from_financial_data(self):
+        client = ParsingOzonClient(
+            [
+                (
+                    "/v4/posting/fbs/list",
+                    {
+                        "postings": [
+                            {
+                                "posting_number": "A-1",
+                                "status": "awaiting_packaging",
+                                "products": [
+                                    {
+                                        "offer_id": "SKU-A",
+                                        "name": "Alpha",
+                                        "quantity": 2,
+                                        "sku": 101,
+                                        "price": {
+                                            "amount": "1400.00",
+                                            "currency": "RUB",
+                                        },
+                                    }
+                                ],
+                                "financial_data": {
+                                    "products": [
+                                        {
+                                            "product_id": 101,
+                                            "customer_price": {
+                                                "amount": "1250.00",
+                                                "currency": "RUB",
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                        "cursor": "",
+                        "has_next": False,
+                    },
+                )
+            ]
+        )
+
+        postings = await client.get_awaiting_packaging()
+
+        self.assertTrue(
+            client.requests[0][1]["with"]["financial_data"]
+        )
+        product = postings[0].products[0]
+        self.assertEqual(product.customer_price, 1250.0)
+        self.assertEqual(product.currency, "RUB")
+        self.assertEqual(
+            postings[0].buyer_total(),
+            (Decimal("2500.00"), "RUB"),
+        )
+
+    async def test_get_posting_falls_back_to_string_price(self):
+        client = ParsingOzonClient(
+            [
+                (
+                    "/v3/posting/fbs/get",
+                    {
+                        "result": {
+                            "posting_number": "A-1",
+                            "status": "awaiting_packaging",
+                            "products": [
+                                {
+                                    "offer_id": "SKU-A",
+                                    "name": "Alpha",
+                                    "quantity": 1,
+                                    "sku": 101,
+                                    "price": "1250.00",
+                                    "currency_code": "RUB",
+                                }
+                            ],
+                        }
+                    },
+                )
+            ]
+        )
+
+        posting = await client.get_posting("A-1")
+
+        self.assertEqual(posting.products[0].customer_price, 1250.0)
+        self.assertEqual(posting.products[0].currency, "RUB")
 
     async def test_warehouse_list_uses_v2_cursor_pagination(self):
         client = ParsingOzonClient(

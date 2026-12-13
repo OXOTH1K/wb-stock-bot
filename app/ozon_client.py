@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -33,6 +34,11 @@ class OzonPostingProduct:
     name: str
     quantity: int
     sku: int = 0
+    # Price the buyer pays for one unit, including seller and Ozon discounts.
+    # `customer_price` is reported inside financial_data; `price` from the
+    # posting itself is the fallback when financial_data is not returned.
+    customer_price: float = 0.0
+    currency: str = ""
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,28 @@ class OzonPosting:
     warehouse_id: int
     products: tuple[OzonPostingProduct, ...]
     substatus: str = ""
+
+    def buyer_total(self) -> tuple[Decimal, str]:
+        """Total amount payable by the buyer, or (0, "") when unknown.
+
+        Products with different currencies are not summed: mixing them would
+        produce a meaningless number.
+        """
+        total = Decimal("0")
+        currency = ""
+        for product in self.products:
+            if product.customer_price <= 0:
+                continue
+            item_currency = product.currency or currency
+            if currency and item_currency and item_currency != currency:
+                return Decimal("0"), ""
+            currency = item_currency
+            total += Decimal(str(product.customer_price)) * int(
+                product.quantity
+            )
+        if total <= 0:
+            return Decimal("0"), ""
+        return total, currency
 
 
 class OzonClient:
@@ -392,7 +420,49 @@ class OzonClient:
                 )
 
     @staticmethod
+    def _money(value: object) -> tuple[float, str]:
+        """Return (amount, currency) for an Ozon price value.
+
+        `/v4/posting/fbs/list` returns `{"amount": "1250.00", "currency":
+        "RUB"}` while `/v3/posting/fbs/get` returns a plain string and a
+        separate `currency_code` field.
+        """
+        currency = ""
+        if isinstance(value, dict):
+            currency = str(value.get("currency") or "").strip().upper()
+            value = value.get("amount")
+        try:
+            amount = float(str(value).replace(",", ".").strip())
+        except (TypeError, ValueError):
+            return 0.0, currency
+        if amount <= 0:
+            return 0.0, currency
+        return amount, currency
+
+    @staticmethod
     def _parse_posting(row: dict) -> OzonPosting:
+        # financial_data carries customer_price, the amount the buyer pays
+        # including both seller and Ozon discounts. Keyed by SKU.
+        financial_prices: dict[int, tuple[float, str]] = {}
+        financial = row.get("financial_data") or {}
+        if isinstance(financial, dict):
+            for item in financial.get("products") or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    sku = int(item.get("product_id") or 0)
+                except (TypeError, ValueError):
+                    sku = 0
+                amount, currency = OzonClient._money(
+                    item.get("customer_price")
+                )
+                if sku > 0 and amount > 0:
+                    financial_prices[sku] = (
+                        amount,
+                        currency
+                        or str(item.get("currency_code") or ""),
+                    )
+
         products: list[OzonPostingProduct] = []
         for item in row.get("products") or []:
             if not isinstance(item, dict):
@@ -413,12 +483,22 @@ class OzonClient:
                 sku = int(sku_raw or 0)
             except (TypeError, ValueError):
                 sku = 0
+            price, price_currency = OzonClient._money(item.get("price"))
+            currency = price_currency or str(
+                item.get("currency_code") or ""
+            )
+            customer_price = price
+            if sku in financial_prices:
+                customer_price, fin_currency = financial_prices[sku]
+                currency = fin_currency or currency
             products.append(
                 OzonPostingProduct(
                     offer_id=offer_id,
                     name=name,
                     quantity=max(0, int(item.get("quantity") or 0)),
                     sku=sku,
+                    customer_price=customer_price,
+                    currency=currency,
                 )
             )
 
@@ -463,7 +543,8 @@ class OzonClient:
                 "with": {
                     "analytics_data": False,
                     "barcodes": False,
-                    "financial_data": False,
+                    # Needed for customer_price, the amount the buyer pays.
+                    "financial_data": True,
                     "legal_info": False,
                 },
             }
@@ -544,7 +625,8 @@ class OzonClient:
                 "with": {
                     "analytics_data": False,
                     "barcodes": False,
-                    "financial_data": False,
+                    # Keeps price data identical to the order-list requests.
+                    "financial_data": True,
                     "product_exemplars": False,
                     "related_postings": False,
                 },
