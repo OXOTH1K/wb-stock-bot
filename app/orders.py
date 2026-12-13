@@ -34,6 +34,10 @@ class FBSOrder:
     # the API did not return any amount.
     buyer_price: int = 0
     currency_code: int = 0
+    # WB `price`: the order value with every discount except the WB Wallet
+    # discount, i.e. the amount shown in the seller portal. The WB Wallet
+    # discount is funded by WB, so it is lower than `buyer_price`.
+    order_price: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,7 +118,7 @@ class OrderMonitor:
             )
 
     def _parse_order(self, row: dict) -> FBSOrder:
-        buyer_price, currency_code = self._buyer_price(row)
+        buyer_price, order_price, currency_code = self._prices(row)
         return FBSOrder(
             id=int(row["id"]),
             article=str(row.get("article") or ""),
@@ -126,6 +130,7 @@ class OrderMonitor:
             offices=tuple(str(x) for x in (row.get("offices") or [])),
             buyer_price=buyer_price,
             currency_code=currency_code,
+            order_price=order_price,
         )
 
     @staticmethod
@@ -135,25 +140,35 @@ class OrderMonitor:
         except (TypeError, ValueError):
             return 0
 
-    def _buyer_price(self, row: dict) -> tuple[int, int]:
-        """Return the buyer amount in kopecks and its ISO 4217 numeric code.
+    def _prices(self, row: dict) -> tuple[int, int, int]:
+        """Return (buyer price, order price, currency) in kopecks.
 
-        `/api/v3/orders/new` returns `finalPrice`/`convertedFinalPrice`, the
-        sum paid by the buyer including every discount. The order-history
-        endpoint used for recovery may expose only `price`, so it is a
-        fallback and the notification still shows an amount.
+        WB reports two amounts:
+
+        * `finalPrice` — the sum paid by the buyer with every discount,
+          including the WB Wallet discount;
+        * `price` — the same order without the WB Wallet discount, which is
+          what the seller portal shows (the wallet discount is funded by WB).
+
+        `*Price` fields use the sale currency, `converted*Price` the seller's
+        country currency, so a pair is read from one currency only. Order
+        history used during recovery may expose just `price`.
         """
         currency_code = self._int(row.get("currencyCode"))
-        for amount_field, currency_field in (
-            ("finalPrice", "currencyCode"),
-            ("convertedFinalPrice", "convertedCurrencyCode"),
-            ("price", "currencyCode"),
-            ("convertedPrice", "convertedCurrencyCode"),
-        ):
-            amount = self._int(row.get(amount_field))
-            if amount > 0:
-                return amount, self._int(row.get(currency_field)) or currency_code
-        return 0, currency_code
+        final = self._int(row.get("finalPrice"))
+        order = self._int(row.get("price"))
+        if final > 0 or order > 0:
+            return (final or order), order, currency_code
+        converted_currency = (
+            self._int(row.get("convertedCurrencyCode")) or currency_code
+        )
+        converted_final = self._int(row.get("convertedFinalPrice"))
+        converted_order = self._int(row.get("convertedPrice"))
+        return (
+            (converted_final or converted_order),
+            converted_order,
+            converted_currency,
+        )
 
     async def _new_orders(self) -> list[FBSOrder]:
         data = await self.wb._json(
@@ -333,6 +348,13 @@ class OrderMonitor:
         price = format_kopecks(order.buyer_price, order.currency_code)
         if price:
             lines.append(f"Цена покупателя: {price}")
+            order_price = format_kopecks(
+                order.order_price, order.currency_code
+            )
+            if order_price and order.order_price > order.buyer_price:
+                lines.append(
+                    f"Цена без скидки WB Кошелёк: {order_price}"
+                )
         if order.offices:
             lines.append(f"Направление WB: {', '.join(order.offices)}")
         if supplies is None:

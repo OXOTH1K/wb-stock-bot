@@ -178,6 +178,62 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
             "Цена покупателя: 999\u00a0₽", tg.broadcasts[0][1]
         )
 
+    async def test_notification_shows_price_without_wb_wallet_discount(self):
+        row = self.row() | {
+            "price": 32100,
+            "finalPrice": 31100,
+            "currencyCode": 643,
+        }
+        monitor, _, tg = self.monitor([row], [])
+
+        await monitor.refresh()
+
+        text = tg.broadcasts[0][1]
+        self.assertIn("Цена покупателя: 311\u00a0₽", text)
+        self.assertIn(
+            "Цена без скидки WB Кошелёк: 321\u00a0₽", text
+        )
+
+    async def test_notification_skips_second_price_without_wallet_discount(self):
+        row = self.row() | {
+            "price": 32100,
+            "finalPrice": 32100,
+            "currencyCode": 643,
+        }
+        monitor, _, tg = self.monitor([row], [])
+
+        await monitor.refresh()
+
+        self.assertNotIn(
+            "Цена без скидки WB Кошелёк", tg.broadcasts[0][1]
+        )
+
+    def test_prices_prefer_the_sale_currency_pair(self):
+        monitor, _, _ = self.monitor()
+
+        prices = monitor._prices({
+            "currencyCode": 643,
+            "finalPrice": 31100,
+            "price": 32100,
+            "convertedCurrencyCode": 933,
+            "convertedFinalPrice": 900,
+            "convertedPrice": 950,
+        })
+
+        self.assertEqual(prices, (31100, 32100, 643))
+
+    def test_prices_fall_back_to_the_converted_pair(self):
+        monitor, _, _ = self.monitor()
+
+        prices = monitor._prices({
+            "currencyCode": 0,
+            "convertedCurrencyCode": 933,
+            "convertedFinalPrice": 900,
+            "convertedPrice": 950,
+        })
+
+        self.assertEqual(prices, (900, 950, 933))
+
     async def test_notification_omits_price_when_api_returns_none(self):
         monitor, _, tg = self.monitor([self.row()], [])
 
