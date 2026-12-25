@@ -14,7 +14,9 @@ class FakeTelegram:
         self.broadcasts = []
         self.edits = []
         self.sent = []
+        self.message_ids = []
         self.fail_broadcasts = 0
+        self._next_message_id = 1000
 
     async def broadcast(self, chat_ids, text, **kwargs):
         self.broadcasts.append((chat_ids, text, kwargs))
@@ -23,11 +25,26 @@ class FakeTelegram:
             return False
         return True
 
+    async def broadcast_messages(self, chat_ids, text, **kwargs):
+        self.broadcasts.append((chat_ids, text, kwargs))
+        if self.fail_broadcasts:
+            self.fail_broadcasts -= 1
+            return False, []
+        sent = []
+        for chat_id in chat_ids:
+            self._next_message_id += 1
+            self.message_ids.append((int(chat_id), self._next_message_id))
+            sent.append((int(chat_id), self._next_message_id))
+        return True, sent
+
     async def edit_message_text(self, chat_id, message_id, text, **kwargs):
         self.edits.append((chat_id, message_id, text, kwargs))
 
     async def send_message(self, chat_id, text, **kwargs):
         self.sent.append((chat_id, text, kwargs))
+        self._next_message_id += 1
+        self.message_ids.append((int(chat_id), self._next_message_id))
+        return {"message_id": self._next_message_id}
 
 
 class FakeWB:
@@ -236,6 +253,94 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         await monitor.refresh()
 
         self.assertNotIn("Цена заказа", tg.broadcasts[0][1])
+
+    async def test_notification_omits_wb_office_direction(self):
+        monitor, _, tg = self.monitor([self.row()], [])
+
+        await monitor.refresh()
+
+        self.assertNotIn("Направление WB", tg.broadcasts[0][1])
+
+    async def test_region_edit_uses_statistics_report(self):
+        row = self.row() | {"rid": "RID-501"}
+        monitor, _, tg = self.monitor([row], [])
+        await monitor.refresh()
+        self.assertNotIn("Регион:", tg.broadcasts[0][1])
+        chat_id, message_id = tg.message_ids[0]
+
+        self.db.archive_wb_orders("orders", [{
+            "srid": "RID-501",
+            "oblastOkrugName": "Южный федеральный округ",
+            "regionName": "Волгоградская область",
+        }])
+        updated = await monitor.update_regions()
+
+        self.assertEqual(updated, 1)
+        edited_chat, edited_id, text, _kwargs = tg.edits[-1]
+        self.assertEqual((edited_chat, edited_id), (chat_id, message_id))
+        lines = text.splitlines()
+        self.assertEqual(lines[2], "Заказ: 501")
+        self.assertEqual(
+            lines[3],
+            "Регион: Южный федеральный округ, Волгоградская область",
+        )
+        self.assertEqual(await monitor.update_regions(), 0)
+        self.assertEqual(len(tg.edits), 1)
+
+    async def test_region_update_preserves_decision_status(self):
+        row = self.row() | {"rid": "RID-502"}
+        monitor, _, tg = self.monitor([row], [])
+        await monitor.refresh()
+        chat_id, message_id = tg.message_ids[0]
+        original = tg.broadcasts[0][1]
+
+        await monitor.handle_callback(
+            chat_id, message_id, "ordskip:501", original
+        )
+        self.assertIn("заказ не добавлять", tg.edits[-1][2])
+
+        self.db.archive_wb_orders("orders", [{
+            "srid": "RID-502",
+            "oblastOkrugName": "Южный федеральный округ",
+            "regionName": "Волгоградская область",
+        }])
+        await monitor.update_regions()
+
+        text = tg.edits[-1][2]
+        self.assertIn(
+            "Регион: Южный федеральный округ, Волгоградская область", text
+        )
+        self.assertIn("заказ не добавлять", text)
+
+    async def test_notification_includes_known_region_immediately(self):
+        row = self.row() | {"rid": "RID-503"}
+        self.db.archive_wb_orders("orders", [{
+            "srid": "RID-503",
+            "oblastOkrugName": "Южный федеральный округ",
+            "regionName": "Волгоградская область",
+        }])
+        monitor, _, tg = self.monitor([row], [])
+
+        await monitor.refresh()
+
+        self.assertIn(
+            "Регион: Южный федеральный округ, Волгоградская область",
+            tg.broadcasts[0][1],
+        )
+        self.assertEqual(await monitor.update_regions(), 0)
+
+    async def test_region_update_waits_for_region_fields(self):
+        row = self.row() | {"rid": "RID-504"}
+        monitor, _, tg = self.monitor([row], [])
+        await monitor.refresh()
+
+        self.assertEqual(await monitor.update_regions(), 0)
+        self.db.archive_wb_orders("orders", [{
+            "srid": "RID-504",
+            "warehouseName": "Казань",
+        }])
+        self.assertEqual(await monitor.update_regions(), 0)
+        self.assertEqual(tg.edits, [])
 
     async def test_failed_new_order_notification_is_retried(self):
         monitor, _, tg = self.monitor([self.row()], [])

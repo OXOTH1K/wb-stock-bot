@@ -19,6 +19,23 @@ class BrandEmojiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bot.broadcast([1, 2], "message"))
         self.assertEqual(bot.calls, [1, 2])
 
+    async def test_broadcast_messages_returns_created_message_ids(self):
+        class RecordingTelegram(TelegramBot):
+            def __init__(self):
+                super().__init__("token")
+                self.payloads = []
+
+            async def _call(self, method, payload):
+                self.payloads.append((method, dict(payload)))
+                return {"message_id": payload["chat_id"] * 10 + len(self.payloads)}
+
+        bot = RecordingTelegram()
+
+        delivered, sent = await bot.broadcast_messages([1, 2], "message")
+
+        self.assertTrue(delivered)
+        self.assertEqual(sent, [(1, 11), (2, 22)])
+
     def test_plain_brand_tokens_build_custom_emoji_entities(self):
         bot = TelegramBot(
             "token",

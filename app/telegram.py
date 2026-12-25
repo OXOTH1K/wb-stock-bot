@@ -181,7 +181,7 @@ class TelegramBot:
         *,
         parse_mode: str | None = None,
         reply_markup: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> Any:
         # Formatted stock pages contain HTML tags and are deliberately kept below
         # Telegram's 4096-character limit so tags are never split between messages.
         if parse_mode:
@@ -208,7 +208,7 @@ class TelegramBot:
             if reply_markup is not None and index == len(chunks) - 1:
                 payload["reply_markup"] = reply_markup
             try:
-                await self._call("sendMessage", payload)
+                result = await self._call("sendMessage", payload)
             except RuntimeError:
                 if not used_custom:
                     raise
@@ -220,7 +220,8 @@ class TelegramBot:
                 )
                 payload["text"] = fallback
                 payload.pop("entities", None)
-                await self._call("sendMessage", payload)
+                result = await self._call("sendMessage", payload)
+        return result
 
     async def edit_message_text(
         self,
@@ -286,16 +287,40 @@ class TelegramBot:
         parse_mode: str | None = None,
         reply_markup: dict[str, Any] | None = None,
     ) -> bool:
+        delivered, _ = await self.broadcast_messages(
+            chat_ids, text, parse_mode=parse_mode, reply_markup=reply_markup
+        )
+        return delivered
+
+    async def broadcast_messages(
+        self,
+        chat_ids: Iterable[int],
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> tuple[bool, list[tuple[int, int]]]:
+        """Send to every chat and return the created message ids."""
         delivered = True
+        sent: list[tuple[int, int]] = []
         for chat_id in chat_ids:
             try:
-                await self.send_message(
+                result = await self.send_message(
                     chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup
                 )
             except Exception:
                 delivered = False
                 log.exception("Failed to send Telegram message to %s", chat_id)
-        return delivered
+                continue
+            message_id = 0
+            if isinstance(result, dict):
+                try:
+                    message_id = int(result.get("message_id") or 0)
+                except (TypeError, ValueError):
+                    message_id = 0
+            if message_id:
+                sent.append((int(chat_id), message_id))
+        return delivered, sent
 
     async def polling_loop(
         self,
