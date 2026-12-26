@@ -276,8 +276,12 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         updated = await monitor.update_regions()
 
         self.assertEqual(updated, 1)
-        edited_chat, edited_id, text, _kwargs = tg.edits[-1]
+        edited_chat, edited_id, text, kwargs = tg.edits[-1]
         self.assertEqual((edited_chat, edited_id), (chat_id, message_id))
+        self.assertEqual(
+            kwargs.get("reply_markup"),
+            tg.broadcasts[0][2]["reply_markup"],
+        )
         lines = text.splitlines()
         self.assertEqual(lines[2], "Заказ: 501")
         self.assertEqual(
@@ -311,6 +315,61 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
             "Регион: Южный федеральный округ, Волгоградская область", text
         )
         self.assertIn("заказ не добавлять", text)
+        self.assertEqual(
+            tg.edits[-1][3].get("reply_markup"),
+            {"inline_keyboard": []},
+        )
+
+    async def test_legacy_region_message_gets_keyboard_restored(self):
+        row = self.row() | {"rid": "RID-505"}
+        monitor, _, tg = self.monitor([row], [])
+        await monitor.refresh()
+        chat_id, message_id = tg.message_ids[0]
+        text = monitor._with_region(
+            tg.broadcasts[0][1], "Южный федеральный округ, Волгоградская область"
+        )
+        # A 1.0.18 row: region already added, keyboard was not stored.
+        monitor._store_message(501, chat_id, message_id, text)
+
+        await monitor.update_regions()
+
+        edited = tg.edits[-1]
+        self.assertEqual((edited[0], edited[1]), (chat_id, message_id))
+        self.assertEqual(edited[2], text)
+        self.assertTrue(
+            edited[3]["reply_markup"]["inline_keyboard"]
+        )
+        self.assertIsNotNone(
+            monitor._stored_markup(chat_id, message_id)
+        )
+
+    def test_existing_message_table_gains_reply_markup_column(self):
+        legacy_db = StateDB(Path(self.tmp.name) / "legacy.sqlite3")
+        legacy_db.conn.execute(
+            """
+            CREATE TABLE order_message (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                order_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                has_region INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+        legacy_db.conn.commit()
+        wb = FakeWB()
+        OrderMonitor(self.settings, wb, FakeTelegram(), legacy_db, 77)
+        columns = {
+            row[1]
+            for row in legacy_db.conn.execute(
+                "PRAGMA table_info(order_message)"
+            )
+        }
+        legacy_db.close()
+        self.assertIn("reply_markup", columns)
 
     async def test_notification_includes_known_region_immediately(self):
         row = self.row() | {"rid": "RID-503"}

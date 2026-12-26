@@ -100,10 +100,24 @@ class OrderMonitor:
                 has_region INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT '',
+                reply_markup TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (chat_id, message_id)
             )
             """
         )
+        columns = {
+            str(row[1])
+            for row in self.db.conn.execute(
+                "PRAGMA table_info(order_message)"
+            )
+        }
+        if "reply_markup" not in columns:
+            # 1.0.18 stored messages without their keyboard, which made
+            # editMessageText drop the inline buttons.
+            self.db.conn.execute(
+                "ALTER TABLE order_message "
+                "ADD COLUMN reply_markup TEXT NOT NULL DEFAULT ''"
+            )
         self.db.conn.commit()
 
     def _state(self, order_id: int) -> tuple[str, str | None] | None:
@@ -389,22 +403,33 @@ class OrderMonitor:
         return "\n".join(lines)
 
     def _store_message(
-        self, order_id: int, chat_id: int, message_id: int, text: str
+        self,
+        order_id: int,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict | None = None,
     ) -> None:
         has_region = 1 if REGION_PREFIX in text else 0
         now = datetime.now(timezone.utc).isoformat()
+        markup = (
+            ""
+            if reply_markup is None
+            else json.dumps(reply_markup, ensure_ascii=False)
+        )
         with self.db.conn:
             self.db.conn.execute(
                 """
                 INSERT INTO order_message(
                     chat_id, message_id, order_id, text, has_region,
-                    created_at
+                    created_at, reply_markup
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, message_id) DO UPDATE SET
                     order_id=excluded.order_id,
                     text=excluded.text,
                     has_region=excluded.has_region,
+                    reply_markup=excluded.reply_markup,
                     attempts=0
                 """,
                 (
@@ -414,23 +439,95 @@ class OrderMonitor:
                     text,
                     has_region,
                     now,
+                    markup,
                 ),
             )
 
     def _update_message_text(
-        self, chat_id: int, message_id: int, text: str
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict | None = None,
     ) -> None:
+        markup = (
+            ""
+            if reply_markup is None
+            else json.dumps(reply_markup, ensure_ascii=False)
+        )
         with self.db.conn:
             self.db.conn.execute(
-                "UPDATE order_message SET text=?, has_region=? "
+                "UPDATE order_message SET text=?, has_region=?, "
+                "reply_markup=? "
                 "WHERE chat_id=? AND message_id=?",
                 (
                     text,
                     1 if REGION_PREFIX in text else 0,
+                    markup,
                     int(chat_id),
                     int(message_id),
                 ),
             )
+
+    def _set_message_markup(
+        self, chat_id: int, message_id: int, reply_markup: dict
+    ) -> None:
+        with self.db.conn:
+            self.db.conn.execute(
+                "UPDATE order_message SET reply_markup=? "
+                "WHERE chat_id=? AND message_id=?",
+                (
+                    json.dumps(reply_markup, ensure_ascii=False),
+                    int(chat_id),
+                    int(message_id),
+                ),
+            )
+
+    def _stored_markup(
+        self, chat_id: int, message_id: int
+    ) -> dict | None:
+        row = self.db.conn.execute(
+            "SELECT reply_markup FROM order_message "
+            "WHERE chat_id=? AND message_id=?",
+            (int(chat_id), int(message_id)),
+        ).fetchone()
+        raw = str(row[0] or "") if row else ""
+        if not raw:
+            return None
+        try:
+            markup = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return markup if isinstance(markup, dict) else None
+
+    async def _keyboard_for(
+        self, order_id: int, chat_id: int, message_id: int
+    ) -> dict | None:
+        """Return the keyboard the message should keep.
+
+        Messages sent by 1.0.18 did not store their keyboard. Rebuild it only
+        while the order still awaits a decision; otherwise a callback has
+        already removed the buttons and an empty keyboard is correct.
+        """
+        markup = self._stored_markup(chat_id, message_id)
+        if markup is not None:
+            return markup
+        state = self._state(order_id)
+        if state is None or state[0] != "notified":
+            return {"inline_keyboard": []}
+        try:
+            order = await self._current_order(order_id)
+            if order is None:
+                return {"inline_keyboard": []}
+            supplies = await self._supplies()
+        except Exception:
+            log.warning(
+                "Could not rebuild WB order keyboard for %s",
+                order_id,
+                exc_info=True,
+            )
+            return None
+        return self._keyboard(order, supplies)
 
     def _order_region(self, order_id: int) -> str:
         """Return the buyer region from the WB statistics archive, if any."""
@@ -526,6 +623,45 @@ class OrderMonitor:
                 "WHERE created_at <> '' AND created_at < ?",
                 ((now - timedelta(days=7)).isoformat(),),
             )
+        # 1.0.18 added the region with editMessageText without the keyboard,
+        # so Telegram removed the inline buttons. Restore them once for
+        # orders that still expect a decision.
+        legacy = self.db.conn.execute(
+            "SELECT chat_id, message_id, order_id, text FROM order_message "
+            "WHERE has_region=1 AND reply_markup=''"
+        ).fetchall()
+        for chat_id, message_id, order_id, text in legacy:
+            markup = await self._keyboard_for(
+                int(order_id), int(chat_id), int(message_id)
+            )
+            if markup is None:
+                continue
+            if (
+                len(markup.get("inline_keyboard") or []) > 0
+            ):
+                try:
+                    await self.tg.edit_message_text(
+                        int(chat_id),
+                        int(message_id),
+                        str(text),
+                        reply_markup=markup,
+                    )
+                except Exception as exc:
+                    if self._is_not_modified(exc):
+                        self._set_message_markup(
+                            int(chat_id), int(message_id), markup
+                        )
+                        continue
+                    log.warning(
+                        "Could not restore WB order keyboard %s/%s",
+                        chat_id,
+                        message_id,
+                        exc_info=True,
+                    )
+                    continue
+            self._set_message_markup(
+                int(chat_id), int(message_id), markup
+            )
         rows = self.db.conn.execute(
             "SELECT chat_id, message_id, order_id, text, attempts "
             "FROM order_message WHERE has_region=0"
@@ -541,11 +677,24 @@ class OrderMonitor:
                     int(chat_id), int(message_id), str(text)
                 )
                 continue
+            markup = await self._keyboard_for(
+                int(order_id), int(chat_id), int(message_id)
+            )
+            if markup is None:
+                continue
             try:
                 await self.tg.edit_message_text(
-                    int(chat_id), int(message_id), new_text
+                    int(chat_id),
+                    int(message_id),
+                    new_text,
+                    reply_markup=markup,
                 )
-            except Exception:
+            except Exception as exc:
+                if self._is_not_modified(exc):
+                    self._finish_region_update(
+                        int(chat_id), int(message_id), new_text
+                    )
+                    continue
                 log.warning(
                     "Could not add region to WB order message %s/%s",
                     chat_id,
@@ -561,6 +710,10 @@ class OrderMonitor:
             )
             updated += 1
         return updated
+
+    @staticmethod
+    def _is_not_modified(exc: Exception) -> bool:
+        return "message is not modified" in str(exc).casefold()
 
     async def _notify(
         self,
@@ -581,7 +734,13 @@ class OrderMonitor:
             reply_markup=reply_markup,
         )
         for chat_id, message_id in sent:
-            self._store_message(order.id, int(chat_id), int(message_id), text)
+            self._store_message(
+                order.id,
+                int(chat_id),
+                int(message_id),
+                text,
+                reply_markup,
+            )
         return delivered
 
     async def refresh(self) -> None:
@@ -733,7 +892,11 @@ class OrderMonitor:
             )
             if message_id:
                 self._store_message(
-                    order.id, chat_id, message_id, text
+                    order.id,
+                    chat_id,
+                    message_id,
+                    text,
+                    self._keyboard(order, supplies),
                 )
             if self._state(order.id) is None:
                 self._remember(order)
@@ -878,7 +1041,7 @@ class OrderMonitor:
                 reply_markup=markup,
             )
         else:
-            self._update_message_text(chat_id, message_id, text)
+            self._update_message_text(chat_id, message_id, text, markup)
 
     async def _current_order(self, order_id: int) -> FBSOrder | None:
         return next((o for o in await self._new_orders() if o.id == int(order_id)), None)
@@ -888,13 +1051,14 @@ class OrderMonitor:
         text = self._text(
             order, supplies, self._order_region(order.id)
         )
+        markup = self._keyboard(order, supplies)
         await self.tg.edit_message_text(
             chat_id,
             message_id,
             text,
-            reply_markup=self._keyboard(order, supplies),
+            reply_markup=markup,
         )
-        self._update_message_text(chat_id, message_id, text)
+        self._update_message_text(chat_id, message_id, text, markup)
 
     async def _create_supply(self, order: FBSOrder) -> str:
         name = f"TG {datetime.now().astimezone():%Y-%m-%d %H:%M}"
